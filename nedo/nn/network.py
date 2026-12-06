@@ -6,6 +6,8 @@ from torch import nn
 
 from ..state import History
 
+MIN_LOG_SCALE = -20.0
+
 
 def soft_clip(value: torch.Tensor) -> torch.Tensor:
     return 10.0 * torch.tanh(value / 10.0)
@@ -101,7 +103,7 @@ class LearnedOptimizer(nn.Module):
         hidden = hidden.reshape(batch, vertices, *hidden.shape[1:])
         direction = direction.reshape(batch, vertices, 3)
         controller = self.scale_controller(hidden.mean(dim=1, keepdim=True))
-        log_scale = history.log_scale + controller.to(history.log_scale.dtype)
+        log_scale = (history.log_scale + controller.to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
         update = log_scale.exp() * direction
         return update, History(raw_gradient, update, log_scale)
 

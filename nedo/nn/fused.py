@@ -18,6 +18,7 @@ WIDTH = 96
 TINY = tl.constexpr(1.1754943508222875e-38)
 INV_SQRT2 = tl.constexpr(0.7071067811865476)
 POOL_SCALE = tl.constexpr(4294967296.0)  # 2**32 fixed-point for deterministic atomic_add
+MIN_LOG_SCALE = tl.constexpr(-20.0)
 
 
 @triton.jit
@@ -176,7 +177,7 @@ def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, N, ROWS:
     y = _silu(tl.sum(pooled[:, None] * tl.load(S1 + k[:, None] * 128 + k[None, :]), 0) + tl.load(BS1 + k))
     col = tl.arange(0, 4)
     z = tl.sum(y[:, None] * tl.load(S2 + k[:, None] * 4 + col[None, :]), 0) + tl.load(BS2 + col)
-    log_scale = tl.load(LS + col, col < 3, 0.0) + (2.0 * libdevice.tanh(z * 0.5) - 1.0)
+    log_scale = tl.maximum(tl.load(LS + col, col < 3, 0.0) + (2.0 * libdevice.tanh(z * 0.5) - 1.0), MIN_LOG_SCALE)
     pid = tl.program_id(0)
     if pid == 0:
         tl.store(LS_NEW + col, log_scale, col < 3)
