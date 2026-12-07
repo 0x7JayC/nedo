@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import math
 
 import torch
+import warp as wp
 
 from ..collision import BodyContactQuery, DAT, Detector, SurfaceDetector
 from ..config import SolverConfig
@@ -9,6 +10,34 @@ from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
 from ..nn.fused import FusedOptimizer
 from ..nn.network import MeshGraph
 from ..state import ContactPairs, ContactSnapshot, Control, History, State
+from ..warp_utils import KernelLauncher, warp_stream
+
+_INIT_MODES = {"inertial": 0, "adaptive": 1, "gravity": 2}
+
+
+@wp.kernel(enable_backward=False)
+def _predict_step(
+    positions: wp.array[wp.vec3],
+    velocity: wp.array[wp.vec3],
+    previous_velocity: wp.array[wp.vec3],
+    vel_scale: float,
+    dt: float,
+    gravity_step: float,
+    mode: int,
+    inertial: wp.array[wp.vec3],
+    target: wp.array[wp.vec3],
+):
+    i = wp.tid()
+    v = velocity[i]
+    inert = positions[i] + vel_scale * v
+    inertial[i] = inert
+    if mode == 0 or gravity_step == 0.0:
+        target[i] = inert
+    elif mode == 2:
+        target[i] = wp.vec3(inert[0], inert[1] - gravity_step, inert[2])
+    else:
+        dy = wp.clamp((previous_velocity[i][1] - v[1]) * dt, 0.0, gravity_step)
+        target[i] = wp.vec3(inert[0], inert[1] - dy, inert[2])
 
 
 @dataclass(frozen=True)
@@ -31,6 +60,7 @@ class Solver:
         self.config = config or SolverConfig()
         self._fused_cache = None
         self.iteration_graph = None
+        self._launcher = KernelLauncher()
         volumetric = model.tets is not None
         base_energy = Energy(model, self.config)
         self.energy = TetEnergy(base_energy) if volumetric else base_energy
@@ -87,6 +117,38 @@ class Solver:
             self.iteration_graph = None
         return self._fused_cache[1]
 
+    def predict(self, state: State, control: Control, *, inertial_out=None, target_out=None):
+        dt = self.model.config.dt
+        damping = math.exp(-self.model.config.damping_rate * dt) if self.model.config.damping_rate else 1.0
+        mode = _INIT_MODES[self.config.initialization]
+        gravity_step = self.model.config.gravity * (dt * dt)
+        if inertial_out is None:
+            inertial_out = torch.empty_like(state.positions)
+        if target_out is None:
+            target_out = inertial_out if (mode == 0 or gravity_step == 0.0) else torch.empty_like(state.positions)
+        prev_vel = state.velocity if state.previous_velocity is None else state.previous_velocity
+        with wp.ScopedStream(warp_stream(state.positions.device), sync_enter=False, sync_exit=False):
+            self._launcher.launch(
+                _predict_step,
+                len(state.positions),
+                [
+                    (state.positions, wp.vec3),
+                    (state.velocity, wp.vec3),
+                    (prev_vel, wp.vec3),
+                    float(dt * damping),
+                    float(dt),
+                    float(gravity_step),
+                    int(mode),
+                    (inertial_out, wp.vec3),
+                    (target_out, wp.vec3),
+                ],
+            )
+        if self.has_pins:
+            inertial_out[self.pin_indices] = control.pin_targets
+            if target_out is not inertial_out:
+                target_out[self.pin_indices] = control.pin_targets
+        return inertial_out, target_out
+
     @torch.no_grad()
     def prepare(self, state: State, control: Control):
         if control.attachment_targets is not None and isinstance(self.energy, StitchEnergy):
@@ -97,23 +159,19 @@ class Solver:
             state.body_contact = self.body_query.query(state.positions, control.body_next, control.body_current)
         else:
             state.body_contact = None
-        dt = self.model.config.dt
-        damping = math.exp(-self.model.config.damping_rate * dt) if self.model.config.damping_rate else 1.0
-        state.inertial = self.constrain(state.positions + dt * damping * state.velocity, control)
+        if state.previous_velocity is None:
+            state.previous_velocity = state.velocity.clone()
+        state.inertial, target = self.predict(state, control)
         if self.dat is None:
             if self.model.config.cloth_contact_stiffness == 0.0:
-                state.collision_snapshot = ContactSnapshot(state.inertial.detach(), self._empty_pairs)
+                state.collision_snapshot = ContactSnapshot(target.detach(), self._empty_pairs)
             else:
-                state.collision_snapshot = self.detect(state.inertial)
-        elif not self.config.reuse_contacts or state.collision_snapshot is None:
-            state.collision_snapshot = self.detect(state.positions)
-        if self.config.predictor_gravity:
-            target = state.inertial.clone()
-            target[:, 1] -= self.model.config.gravity * (dt * dt)
-            target = self.constrain(target, control)
-            if self.dat is None:
-                state.candidate = target.detach()
-            else:
+                state.collision_snapshot = self.detect(target)
+            state.candidate = target.detach()
+        else:
+            if not self.config.reuse_contacts or state.collision_snapshot is None:
+                state.collision_snapshot = self.detect(state.positions)
+            if target is not state.inertial:
                 state.candidate = state.positions.detach()
                 for _ in range(8):
                     projection = self.dat.project(state.collision_snapshot, target, state.candidate)
@@ -121,8 +179,8 @@ class Solver:
                     if not projection.needs_refresh[0]:
                         break
                     state.collision_snapshot = self.detect(state.candidate)
-        else:
-            state.candidate = self._truncate(state, state.inertial).detach()
+            else:
+                state.candidate = self._truncate(state, state.inertial).detach()
         state.iteration = 0
         if state.history is None:
             state.history = self.network.initial_history(state.positions[None])
@@ -195,6 +253,7 @@ class Solver:
     def finish(self, state: State, *, velocity: torch.Tensor | None = None):
         if velocity is None:
             velocity = (state.candidate - state.positions) / self.model.config.dt
+        state.previous_velocity = state.velocity.detach()
         state.velocity = velocity.detach()
         state.positions = state.candidate.detach()
         state.candidate = None
@@ -227,6 +286,7 @@ class Solver:
                 state.iteration = graph.last_status[ITER_INDEX]
                 state.positions = graph.state.positions.clone()
                 state.velocity = graph.state.velocity.clone()
+                state.previous_velocity = graph.state.previous_velocity.clone()
                 graph.store(state, materialize_snapshot=False)
                 if control.attachment_targets is not None and isinstance(self.energy, StitchEnergy):
                     self.energy.targets = control.attachment_targets
@@ -272,6 +332,7 @@ class Solver:
             )
             terms = scalar_terms(raw_terms)
             dt = self.model.config.dt
+            graph.state.previous_velocity.copy_(graph.state.velocity)
             graph.state.velocity.copy_((graph.state.candidate - graph.state.positions) / dt)
             graph.state.positions.copy_(graph.state.candidate)
             graph.store_snapshot(state)
@@ -280,6 +341,7 @@ class Solver:
             state.collision_snapshot = None
         state.positions = graph.state.positions.clone()
         state.velocity = graph.state.velocity.clone()
+        state.previous_velocity = graph.state.previous_velocity.clone()
         state.history = graph.state.history.clone()
         state.candidate = None
         state.inertial = None
@@ -378,5 +440,6 @@ class Solver:
                 state.collision_snapshot = None
             graph.state.positions.copy_(state.positions)
             graph.state.velocity.copy_(state.velocity)
+            graph.state.previous_velocity.copy_(state.previous_velocity)
             graph.mark_resident(state)
         return scalar_terms(terms) if compute_energy else {}

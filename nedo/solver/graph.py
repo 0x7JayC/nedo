@@ -8,7 +8,6 @@ When `reuse_contacts=True`, consecutive calls to `Solver.step` / `Solver.step_ma
 without host synchronization until an energy query or contact buffer capacity overflow occurs.
 """
 from dataclasses import replace
-import math
 from weakref import proxy
 
 import torch
@@ -53,11 +52,13 @@ def _reset_step_status(status: wp.array[int], prepare_pending: wp.array[int], fi
 
 
 @wp.kernel(enable_backward=False)
-def _maybe_finish(candidate: wp.array[wp.vec3], positions: wp.array[wp.vec3], velocity: wp.array[wp.vec3],
+def _maybe_finish(candidate: wp.array[wp.vec3], positions: wp.array[wp.vec3],
+                  velocity: wp.array[wp.vec3], previous_velocity: wp.array[wp.vec3],
                   status: wp.array[int], finish_flag: wp.array[int], dt: float, total_iters: int):
     if finish_flag[0] == 0 or status[ITER_INDEX] != total_iters or status[_REFRESH] != 0:
         return
     i = wp.tid()
+    previous_velocity[i] = velocity[i]
     velocity[i] = (candidate[i] - positions[i]) / dt
     positions[i] = candidate[i]
 
@@ -108,6 +109,13 @@ def _remap_surface_ids(ids: wp.array[wp.int32], surface_ids: wp.array[wp.int32],
 
 
 @wp.kernel(enable_backward=False)
+def _predictor_init(refresh: wp.array[int], remaining: wp.array[int],
+                    status: wp.array[int], cond: wp.array[int]):
+    remaining[0] = 7
+    cond[0] = wp.int32(refresh[0] != 0 and status[_REFRESH] == 0)
+
+
+@wp.kernel(enable_backward=False)
 def _predictor_advance(refresh: wp.array[int], remaining: wp.array[int],
                        status: wp.array[int], cond: wp.array[int]):
     remaining[0] -= 1
@@ -132,9 +140,11 @@ class IterationGraph:
         self._capture_graph(state, control)
 
     def _init_state(self, solver, state, control):
+        prev_vel = state.velocity if state.previous_velocity is None else state.previous_velocity
         self.state = State(
             state.positions.clone(),
             state.velocity.clone(),
+            previous_velocity=prev_vel.clone(),
             history=state.history.clone(),
             candidate=state.candidate.clone(),
             inertial=state.inertial.clone(),
@@ -196,7 +206,7 @@ class IterationGraph:
         self.prepare_pending_wp = wp.from_torch(self.prepare_pending)
         self.finish_flag_wp = wp.from_torch(self.finish_flag)
 
-        if solver.config.predictor_gravity and solver.dat is not None:
+        if solver.config.initialization != "inertial" and solver.model.config.gravity != 0.0 and solver.dat is not None:
             self.pred_remaining = torch.zeros_like(self.condition)
             self.pred_cond = torch.zeros_like(self.condition)
             self.pred_target = torch.empty_like(state.positions)
@@ -261,6 +271,7 @@ class IterationGraph:
                 from_torch(state.candidate, dtype=wp.vec3),
                 from_torch(state.positions, dtype=wp.vec3),
                 from_torch(state.velocity, dtype=wp.vec3),
+                from_torch(state.previous_velocity, dtype=wp.vec3),
                 self.status_wp,
                 self.finish_flag_wp,
                 float(self.solver.model.config.dt),
@@ -340,15 +351,18 @@ class IterationGraph:
         targets = [
             self.state.positions,
             self.state.velocity,
+            self.state.previous_velocity,
             self.state.history.last_gradient,
             self.state.history.last_update,
             self.state.history.log_scale,
             self.state.candidate,
             self.state.inertial,
         ]
+        prev_vel = state.velocity if state.previous_velocity is None else state.previous_velocity
         sources = [
             state.positions,
             state.velocity,
+            prev_vel,
             state.history.last_gradient,
             state.history.last_update,
             state.history.log_scale,
@@ -390,34 +404,32 @@ class IterationGraph:
                 prev_faces=self.body_prev_faces,
                 refit=False,
             )
-        dt = solver.model.config.dt
-        damping = math.exp(-solver.model.config.damping_rate * dt) if solver.model.config.damping_rate else 1.0
-        inertial = solver.constrain(state.positions + (dt * damping) * state.velocity, control)
-        state.inertial.copy_(inertial)
         if solver.dat is None:
-            state.candidate.copy_(state.inertial)
-            if solver.config.predictor_gravity:
-                state.candidate[:, 1] -= solver.model.config.gravity * (dt * dt)
-                state.candidate.copy_(solver.constrain(state.candidate, control))
+            solver.predict(state, control, inertial_out=state.inertial, target_out=state.candidate)
             self.status[_REFRESH:_REFRESH + 1].zero_()
             self.condition.fill_(1)
             self.prepare_pending.zero_()
             return
         self.status[_REFRESH:_REFRESH + 1].zero_()
+        target = state.inertial if self.pred_target is None else self.pred_target
+        solver.predict(state, control, inertial_out=state.inertial, target_out=target)
+        projection = solver.dat.project(
+            self.snapshot, target, state.positions, pair_counts=self.pair_counts,
+        )
+        state.candidate.copy_(projection.positions)
+        wp.capture_if(wp.from_torch(projection.needs_refresh), self.refresh)
         if self.pred_target is not None:
-            target = state.inertial.clone()
-            target[:, 1] -= solver.model.config.gravity * (dt * dt)
-            self.pred_target.copy_(solver.constrain(target, control))
-            state.candidate.copy_(state.positions)
-            self.pred_remaining.fill_(8)
-            self.pred_cond.fill_(1)
-            wp.capture_while(self.pred_cond_wp, self._predictor_step)
-        else:
-            projection = solver.dat.project(
-                self.snapshot, state.inertial, state.positions, pair_counts=self.pair_counts,
+            wp.launch(
+                _predictor_init,
+                1,
+                inputs=[
+                    wp.from_torch(projection.needs_refresh),
+                    self.pred_remaining_wp,
+                    self.status_wp,
+                    self.pred_cond_wp,
+                ],
             )
-            state.candidate.copy_(projection.positions)
-            wp.capture_if(wp.from_torch(projection.needs_refresh), self.refresh)
+            wp.capture_while(self.pred_cond_wp, self._predictor_step)
         self.condition.copy_(1 - self.status[_REFRESH:_REFRESH + 1])
         self.prepare_pending.zero_()
 

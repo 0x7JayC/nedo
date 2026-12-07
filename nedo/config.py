@@ -59,7 +59,7 @@ class SolverConfig:
     dat: bool = False
     query_radius: float = 0.02
     dat_gamma: float = 0.85
-    predictor_gravity: bool = False
+    initialization: str = "adaptive"
     rest_exclusion_radius: float = 0.0
     filter_rings: int = 2
     edge_eps: float = 1e-5
@@ -69,6 +69,8 @@ class SolverConfig:
     graph_pair_reserve: tuple[int, int] | None = None
 
     def __post_init__(self):
+        if self.initialization not in ("inertial", "adaptive", "gravity"):
+            raise ValueError(f"Unknown initialization mode: {self.initialization!r}")
         if self.grid_row_reserve is not None:
             object.__setattr__(self, "grid_row_reserve", tuple(self.grid_row_reserve))
         if self.graph_pair_reserve is not None:

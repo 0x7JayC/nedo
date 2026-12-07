@@ -23,3 +23,4 @@ solver:
   filter_rings: 2
   edge_eps: 0.00001
   reuse_contacts: true
+  initialization: adaptive

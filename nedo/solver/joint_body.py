@@ -66,8 +66,10 @@ class JointBody:
         else:
             previous = None
 
-        state.inertial = state.positions + solver.model.config.dt * state.velocity
-        state.candidate, self.positions = self.joint.project(state.positions, frame_body, state.inertial, frame_body)
+        if state.previous_velocity is None:
+            state.previous_velocity = state.velocity.clone()
+        state.inertial, init_target = solver.predict(state, control)
+        state.candidate, self.positions = self.joint.project(state.positions, frame_body, init_target, frame_body)
         state.collision_snapshot = self.joint.cloth_snapshot
         state.iteration = 0
         if state.history is None:

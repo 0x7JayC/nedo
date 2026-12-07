@@ -94,6 +94,7 @@ class ContactSnapshot:
 class State:
     positions: torch.Tensor
     velocity: torch.Tensor
+    previous_velocity: torch.Tensor | None = None
     history: History | None = None
     candidate: torch.Tensor | None = None
     inertial: torch.Tensor | None = None

@@ -20,7 +20,6 @@ solver:
   dat: true
   query_radius: 0.005
   dat_gamma: 0.85
-  predictor_gravity: true
   rest_exclusion_radius: 0.0025
   filter_rings: 2
 save_stride: 10
