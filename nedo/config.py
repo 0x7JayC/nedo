@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 
 import torch
@@ -100,7 +101,17 @@ def resolve_device() -> torch.device:
 
 
 def inference_weights(checkpoint):
-    return {"network": checkpoint["network"], "config": {"network": checkpoint["config"]["network"]}}
+    network = {key: value.detach().cpu() for key, value in checkpoint["network"].items()}
+    return {"network": network, "config": {"network": checkpoint["config"]["network"]}}
+
+
+def save_checkpoint(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("wb") as handle:
+        torch.save(payload, handle)
+    os.replace(tmp, path)
 
 
 def load_checkpoint(path):

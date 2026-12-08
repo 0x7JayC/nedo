@@ -41,6 +41,20 @@ def node_features(
     return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
 
 
+def packed_node_features(*, gradient, history, pinned, lengths, node_ids):
+    mask = pinned[:, None]
+    raw_gradient = gradient.detach().masked_fill(mask, 0)
+    tiny = torch.finfo(raw_gradient.dtype).tiny
+    peak = torch.segment_reduce(raw_gradient.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+    scaled = raw_gradient / torch.where(peak > 0, peak, 1.0)[node_ids, None]
+    free_count = torch.segment_reduce((~pinned).to(raw_gradient.dtype), "sum", lengths=lengths, unsafe=True)
+    count = (free_count * 3).clamp_min(1)
+    mean_square = torch.segment_reduce(scaled.square().sum(-1), "sum", lengths=lengths, unsafe=True) / count
+    gradient_rms = (peak * mean_square.clamp_min(tiny).sqrt()).clamp_min(tiny)[node_ids, None]
+    update_scale = history.log_scale.exp().clamp_min(tiny).squeeze(1)[node_ids]
+    return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
+
+
 @dataclass(frozen=True)
 class MeshGraph:
     neighbors: torch.Tensor
@@ -59,6 +73,35 @@ class MeshGraph:
             self.neighbors, values.flatten(1).float(), self.row_ptr,
             mode="mean", include_last_offset=True)
         return mean.to(values.dtype).reshape_as(values)
+
+
+class NormalizeBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, value: torch.Tensor) -> torch.Tensor:
+        return value
+
+    @staticmethod
+    def backward(ctx, gradient: torch.Tensor) -> tuple[torch.Tensor]:
+        dims = tuple(range(1, gradient.ndim))
+        peak = gradient.abs().amax(dim=dims, keepdim=True)
+        scaled = gradient / torch.where(peak > 0, peak, torch.ones_like(peak))
+        norm = scaled.square().sum(dim=dims, keepdim=True).sqrt()
+        return (scaled / torch.where(norm > 0, norm, torch.ones_like(norm)),)
+
+
+class NormalizePackedBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, value, lengths, node_ids):
+        ctx.save_for_backward(lengths, node_ids)
+        return value
+
+    @staticmethod
+    def backward(ctx, gradient):
+        lengths, node_ids = ctx.saved_tensors
+        peak = torch.segment_reduce(gradient.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+        scaled = gradient / torch.where(peak > 0, peak, 1.0)[node_ids, None]
+        norm = torch.segment_reduce(scaled.square().sum(-1), "sum", lengths=lengths, unsafe=True).sqrt()
+        return scaled / torch.where(norm > 0, norm, 1.0)[node_ids, None], None, None
 
 
 class MeanGraphBlock(nn.Module):
@@ -101,11 +144,20 @@ class LearnedOptimizer(nn.Module):
         features, raw_gradient = node_features(gradient=gradient, history=history, pinned=pinned)
         hidden, direction = self.encode(features.flatten(0, 1), graph)
         hidden = hidden.reshape(batch, vertices, *hidden.shape[1:])
-        direction = direction.reshape(batch, vertices, 3)
+        direction = NormalizeBackward.apply(direction.reshape(batch, vertices, 3))
         controller = self.scale_controller(hidden.mean(dim=1, keepdim=True))
-        log_scale = (history.log_scale + controller.to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        log_scale = (history.log_scale + NormalizeBackward.apply(controller).to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
         update = log_scale.exp() * direction
         return update, History(raw_gradient, update, log_scale)
+
+    def forward_packed(self, features, graph, previous_log_scale, lengths, node_ids):
+        hidden, direction = self.encode(features, graph)
+        direction = NormalizePackedBackward.apply(direction, lengths, node_ids)
+        pooled = hidden.new_zeros(lengths.shape[0], hidden.shape[1]).index_add(0, node_ids, hidden)
+        pooled = pooled / lengths.clamp_min(1)[:, None]
+        controller = NormalizeBackward.apply(self.scale_controller(pooled[:, None]))
+        log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        return log_scale.exp().squeeze(1)[node_ids] * direction, log_scale
 
     def encode(self, features: torch.Tensor, graph: MeshGraph) -> tuple[torch.Tensor, torch.Tensor]:
         dtype = self.input_encoder[0].weight.dtype
@@ -120,3 +172,7 @@ class LearnedOptimizer(nn.Module):
 
     def scale_controller(self, features):
         return 2.0 * torch.tanh(self.scale_head(features) / 2.0) - 1.0
+
+
+def forward_packed(network: LearnedOptimizer, features, graph, previous_log_scale, lengths, node_ids):
+    return network.forward_packed(features, graph, previous_log_scale, lengths, node_ids)

@@ -91,7 +91,11 @@ class JointBody:
             )
             body_dirty = self.joint.last_body_moved
             state.collision_snapshot = self.joint.cloth_snapshot
-            state.history = History(history.last_gradient, (state.candidate - candidate)[None], history.log_scale)
+            state.history = History(
+                history.last_gradient,
+                (state.candidate - candidate)[None],
+                solver.clamp_log_scale(history.log_scale),
+            )
             state.iteration += 1
 
         self.metrics = {}

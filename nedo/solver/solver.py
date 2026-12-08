@@ -51,10 +51,11 @@ class StepResult:
 class Solver:
     """Time-stepper optimizing the incremental potential with a learned graph optimizer."""
 
-    def __init__(self, model, network, body_faces, *, config=None, prescribe_pins=False):
+    def __init__(self, model, network, body_faces, *, config=None, prescribe_pins=False,
+                 body_query=None, detector=None, graph=None, pin_indices=None):
         self.model = model
         self.network = network
-        self.pin_indices = model.pinned.nonzero().flatten()
+        self.pin_indices = model.pinned.nonzero().flatten() if pin_indices is None else pin_indices
         self.has_pins = self.pin_indices.numel() > 0
         self.prescribe_pins = prescribe_pins
         self.config = config or SolverConfig()
@@ -64,22 +65,40 @@ class Solver:
         volumetric = model.tets is not None
         base_energy = Energy(model, self.config)
         self.energy = TetEnergy(base_energy) if volumetric else base_energy
-        self.detector = SurfaceDetector(model, self.config) if volumetric else Detector(model, self.config)
-        self.body_query = BodyContactQuery(body_faces) if len(body_faces) else None
+        if detector is not None:
+            detector.model = model
+            detector.config = self.config
+            self.detector = detector
+        else:
+            self.detector = SurfaceDetector(model, self.config) if volumetric else Detector(model, self.config)
+        if body_query is not None:
+            self.body_query = body_query
+        else:
+            self.body_query = BodyContactQuery(body_faces) if len(body_faces) else None
         self._empty_pairs = ContactPairs(
             *(torch.empty(0, dtype=torch.int32, device=model.rest.device) for _ in range(4))
         )
 
-        loops = torch.arange(len(model.rest), device=model.rest.device).expand(2, -1)
-        graph_edges = model.edges if model.graph_edges is None else model.graph_edges
-        edges = torch.cat((graph_edges.T, graph_edges.T.flip(0), loops), dim=1)
-        self.graph = MeshGraph.build(edges, len(model.rest))
+        if graph is not None:
+            self.graph = graph
+        else:
+            loops = torch.arange(len(model.rest), device=model.rest.device).expand(2, -1)
+            graph_edges = model.edges if model.graph_edges is None else model.graph_edges
+            edges = torch.cat((graph_edges.T, graph_edges.T.flip(0), loops), dim=1)
+            self.graph = MeshGraph.build(edges, len(model.rest))
 
-        self.inference_network()
+        if not network.training:
+            self.inference_network()
         if self.config.dat:
             self.dat = DAT(model, query_radius=self.config.query_radius, gamma=self.config.dat_gamma)
+            # Cap learned log_scale to DAT's single-step displacement radius to prevent runaway scale feedback.
+            self.max_log_scale = math.log(0.5 * self.dat.gamma * self.dat.query_radius)
         else:
             self.dat = None
+            self.max_log_scale = None
+
+    def clamp_log_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
+        return log_scale if self.max_log_scale is None else log_scale.clamp_max(self.max_log_scale)
 
     @torch.no_grad()
     def detect(self, reference) -> ContactSnapshot:
@@ -87,7 +106,7 @@ class Solver:
         contacts = self.detector.detect(
             reference,
             self.config.query_radius,
-            capture=self.config.cuda_graph,
+            capture=self.config.cuda_graph and not self.network.training,
         )
         return ContactSnapshot(reference, contacts)
 
@@ -218,11 +237,16 @@ class Solver:
                 cloth_stiffness=cloth_stiffness,
                 body_stiffness=body_stiffness,
             )
-        next_history = History(history.last_gradient, (proposal - current)[None], history.log_scale)
+        next_history = History(
+            history.last_gradient,
+            (proposal - current)[None],
+            self.clamp_log_scale(history.log_scale),
+        )
         return StepResult(proposal, next_history, energy, terms)
 
     def network_update(self, inputs):
-        return self.inference_network()(**inputs)
+        network = self.network if self.network.training else self.inference_network()
+        return network(**inputs)
 
     def iterate(self, state: State, control: Control, *, body_stiffness=None,
                 cloth_stiffness=None, compute_energy=True) -> StepResult:
@@ -267,7 +291,7 @@ class Solver:
     @torch.no_grad()
     def step(self, state: State, control: Control, *, body_stiffness=None, cloth_stiffness=None,
              compute_energy=True):
-        if self.config.cuda_graph:
+        if self.config.cuda_graph and not self.network.training:
             from .graph import ITER_INDEX
 
             self.inference_network()
@@ -356,7 +380,7 @@ class Solver:
                   compute_last_energy=False):
         if not controls:
             return {}
-        if len(controls) > 1 and self.config.cuda_graph:
+        if len(controls) > 1 and self.config.cuda_graph and not self.network.training:
             self.inference_network()
             key = (body_stiffness, cloth_stiffness)
             graph = self.iteration_graph

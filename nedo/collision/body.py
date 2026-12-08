@@ -340,7 +340,15 @@ class BodyContactQuery:
         for event in self._refit_done:
             main_stream.wait_event(event)
 
-    def refit(self, body, *, merged=True):
+    def reset_mesh(self):
+        """Drop cached BVH meshes while preserving precomputed face components."""
+        self.points = None
+        self.mesh = None
+        self.component_meshes.clear()
+        self.shapes.clear()
+        self.shape_array = None
+
+    def refit(self, body, *, merged=True, update_bounds=True):
         dev = wp.device_from_torch(body.device)
         if self.points is None:
             self.points = body.contiguous().clone()
@@ -365,7 +373,8 @@ class BodyContactQuery:
                 else:
                     self.mesh.refit()
             self._refit_components(dev)
-        self._update_bounds(points_wp, dev)
+        if update_bounds:
+            self._update_bounds(points_wp, dev)
         return self.mesh.id if self.mesh is not None else None
 
     def allocate_planes(self, n, device) -> ContactPlanes:

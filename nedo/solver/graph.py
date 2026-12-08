@@ -67,13 +67,19 @@ def _maybe_finish(candidate: wp.array[wp.vec3], positions: wp.array[wp.vec3],
 def _accept(previous: wp.array[wp.vec3], proposed: wp.array[wp.vec3], gradient: wp.array[wp.vec3],
             scale: wp.array[wp.vec3], positions: wp.array[wp.vec3], last_gradient: wp.array[wp.vec3],
             last_update: wp.array[wp.vec3], log_scale: wp.array[wp.vec3],
-            status: wp.array[int], condition: wp.array[int], refresh: wp.array[int]):
+            status: wp.array[int], condition: wp.array[int], refresh: wp.array[int],
+            max_log_scale: float):
     i = wp.tid()
     last_update[i] = proposed[i] - previous[i]
     last_gradient[i] = gradient[i]
     positions[i] = proposed[i]
     if i < log_scale.shape[0]:
-        log_scale[i] = scale[i]
+        s = scale[i]
+        log_scale[i] = wp.vec3(
+            wp.min(s[0], max_log_scale),
+            wp.min(s[1], max_log_scale),
+            wp.min(s[2], max_log_scale),
+        )
     if i == 0:
         status[ITER_INDEX] += 1
         status[_REFRESH] = refresh[0]
@@ -493,10 +499,11 @@ class IterationGraph:
             )
         ]
         host_refresh = self.no_refresh if self.query is not None else refresh
+        max_log_scale = 1.0e30 if solver.max_log_scale is None else solver.max_log_scale
         wp.launch(
             _accept,
             len(current),
-            inputs=[*arrays, self.status_wp, self.condition_wp, wp.from_torch(host_refresh)],
+            inputs=[*arrays, self.status_wp, self.condition_wp, wp.from_torch(host_refresh), float(max_log_scale)],
         )
         if self.query is not None:
             wp.capture_if(wp.from_torch(refresh), self.refresh)

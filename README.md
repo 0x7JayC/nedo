@@ -4,18 +4,21 @@ Jingyu Zhou\*, Chenyang Zhou\*, Junjie Cao†, Miles Macklin, Anka He Chen†
 
 \* Equal contribution † Corresponding authors
 
-[Project Page](https://zhoujingyu.com/nedo/) | [Paper](https://zhoujingyu.com/nedo.pdf) | [Video (YouTube)](https://www.youtube.com/watch?v=L8yE6wU7ZVw) | [Video (BiliBili)](https://www.bilibili.com/video/BV1CiCwzBE62)
+[Project Page](https://zhoujingyu.com/nedo/) | [Paper](https://zhoujingyu.com/nedo.pdf) | [X (Twitter)](https://x.com/AnkaHeChen/status/2129458926328639587) | [Video (YouTube)](https://www.youtube.com/watch?v=L8yE6wU7ZVw) | [Video (BiliBili)](https://www.bilibili.com/video/BV1CiCwzBE62)
 
 ![teaser of neural deformable optimizer](./assets/teaser.jpg)
 
-This repository provides a simplified implementation of Neural Deformable Optimizer. It covers most features, excluding training, configurable history, etc. The full implementation will be released in a future update.
+This repository provides a standalone implementation of Neural Deformable Optimizer (NeDO).
 
-- **2026-12-06** We released the **simplified** implementation.
+We are also actively integrating NeDO into [Newton](https://github.com/newton-physics/newton-neural) as `SolverNeDO`, expanding the "D" from *Deformable* to *Dynamics* with experimental support for rigid bodies, articulations, and more. See [PR #8](https://github.com/newton-physics/newton-neural/pull/8).
+
+- **2026-12-08** We released the training code.
+- **2026-12-06** We released the simplified implementation and [posted about it on X (Twitter)](https://x.com/AnkaHeChen/status/2129458926328639587).
 - **2026-12-04** We released the [paper](https://zhoujingyu.com/nedo.pdf) and [video](https://www.youtube.com/watch?v=L8yE6wU7ZVw).
 
 ## Installation
 
-Requirements: Linux with an NVIDIA GPU (CUDA 12).
+Tested Environment: Linux with an NVIDIA GPU (CUDA 12).
 
 ```bash
 conda env create -f environment.yml
@@ -28,11 +31,13 @@ Optional dependencies for rendering videos:
 python -m pip install pyvista imageio-ffmpeg
 ```
 
+## Inference
+
 ### Pretrained Checkpoint
 
-The pretrained checkpoint (`checkpoints/2026-12-05.pt`) was trained fully self-supervised for 500,000 steps on 15 single-layer garments and 56 human motion sequences, taking 98 minutes on a single NVIDIA RTX 4090. Additional checkpoints will be released in the future.
+The pretrained checkpoint (`checkpoints/2026-12-05.pt`) was trained fully self-supervised for 500,000 steps on 15 single-layer garments and 56 human motion sequences, taking ~~98 minutes~~ **48 minutes and 47 seconds** on a single NVIDIA RTX 4090. Additional checkpoints will be released in the future.
 
-### Download Example Data
+### Examples
 
 Download [nedo-examples.zip](https://www.dropbox.com/scl/fo/j3puihucujjhusfx2c032/AGu0QpQhrjpCZPbdRH5TAwk?rlkey=v2drpf47bvf4g9t86a9f67jxh&st=k2y2y1oq&dl=0) and unpack it next to `nedo/`:
 
@@ -42,7 +47,7 @@ path/to/workspace/
 └── nedo-examples/
 ```
 
-## Inference
+Then run the following commands:
 
 ```bash
 # Climbing stairs with two garments
@@ -106,6 +111,49 @@ python infer.py --config examples/configs/beam-stiffness-ratio.yaml --weights ch
 python render.py outputs/beam-stiffness-ratio
 ```
 
+## Training
+
+### Training Data
+
+Training uses 15 garment assets from [HOOD](https://github.com/dolorousrtur/hood) and [ContourCraft](https://github.com/dolorousrtur/ContourCraft), 56 human motion sequences from [VTO-Dataset](https://github.com/isantesteban/vto-dataset), and the [SMPL](https://smpl.is.tue.mpg.de) body model.
+
+1. Download [hood_data.zip](https://drive.google.com/file/d/1RdA4L6Fy50VsKZ8k7ySp5ps5YtWoHSgs/view?usp=sharing) and [ccraft_data.zip](https://drive.google.com/file/d/1NfxAeaC2va8TWMjiO_gbAcVPnZ8BYFPD/view?usp=sharing).
+2. Download `SMPL_python_v.1.1.0.zip` from [SMPL](https://smpl.is.tue.mpg.de).
+3. Clone `vto-dataset`:
+
+   ```bash
+   git clone https://github.com/isantesteban/vto-dataset.git
+   ```
+
+Unpack the archives and place all datasets under a `datasets/` directory next to `nedo/`:
+
+```text
+path/to/workspace/
+├── nedo/
+└── datasets/
+    ├── SMPL_python_v.1.1.0/
+    ├── hood_data/
+    ├── ccraft_data/
+    └── vto-dataset/
+```
+
+Then prepare the cached garment meshes and motion sequences:
+
+```bash
+python prepare_data.py --config train.yaml
+```
+
+### Start Training
+
+In our test, training takes 48 minutes on a single NVIDIA RTX 4090, using ~9-10 GB of GPU memory.
+
+```bash
+python train.py --config train.yaml --output outputs/train
+
+# Resume
+python train.py --config train.yaml --output outputs/train --resume outputs/train/checkpoint.pt
+```
+
 ## Repository Structure
 
 ```text
@@ -116,8 +164,12 @@ nedo/
 │   ├── collision/      # Broad-phase, body BVH, and DAT
 │   ├── energy/         # Elasticity, contact, and stitches
 │   ├── nn/             # Neural network
-│   └── solver/         # Solver and CUDA Graph
+│   ├── solver/         # Solver and CUDA Graph
+│   └── train/          # Self-supervised training loop, dataset, and SMPL helpers
 ├── config.yaml         # Default configuration
+├── train.yaml          # Training configuration
+├── prepare_data.py     # Training data preparation entrypoint
+├── train.py            # Training entrypoint
 ├── infer.py            # Inference entrypoint
 └── render.py           # Rollout renderer
 ```
@@ -141,4 +193,4 @@ The inference examples use assets from [Gaia](https://github.com/AnkaChan/Gaia),
 
 ## License
 
-This repository is licensed under the [Apache License 2.0](LICENSE).
+This repository is licensed under [Apache License 2.0](LICENSE).
